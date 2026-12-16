@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Check local deps and that the API accepts a trivial query.
+# There is no local datadir. ./load overwrites the remote table.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+
+for tool in curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing required binary: $tool" >&2; exit 1; }
+done
+
+at_sql 'SELECT 1' >/dev/null
+echo "Altertable API: ${ALTERTABLE_API_URL}"
+echo "target: ${AT_TABLE_SQL}  compute: ${ALTERTABLE_COMPUTE_SIZE}"
+echo "Adapter ready."

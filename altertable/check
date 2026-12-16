@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Exit 0 once the API answers SELECT 1. Fails while ./stop's flag is set,
+# including before the table exists (the driver probes before ./load).
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+
+if [[ -f "$AT_STOPPED" ]]; then
+    exit 1
+fi
+AT_CURL_MAX_TIME=20
+at_sql 'SELECT 1' >/dev/null

@@ -1,0 +1,11 @@
+{
+  "engine": "Altertable",
+  "dataset": "otel_logs_1b",
+  "build": "L",
+  "engine_version": "v2.0.1",
+  "load_time": 8191.953,
+  "data_size": 66021106387,
+  "os": "Darwin 27.2.0",
+  "date": "2026-12-15",
+  "loaded_by": "queries.sql"
+}

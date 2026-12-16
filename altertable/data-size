@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# On-disk bytes of the table's Parquet files plus the TNVYX sidecars.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+at_require_config
+
+sql=$(cat <<EOF
+SELECT (
+    COALESCE((
+        SELECT SUM(file_size_bytes)::BIGINT
+        FROM ducklake_table_info('${ALTERTABLE_CATALOG}')
+        WHERE table_name = '${ALTERTABLE_TABLE}'
+    ), 0)
+    + COALESCE((
+        SELECT SUM(total_file_size_bytes)::BIGINT
+        FROM ducklake_search_indexes('${ALTERTABLE_CATALOG}', '${ALTERTABLE_SCHEMA}', '${ALTERTABLE_TABLE}')
+    ), 0)
+)::BIGINT
+EOF
+)
+
+row=$(at_sql "$sql" | tail -n1)
+bytes=$(jq -er '.[0] // empty' <<<"$row")
+if [[ ! "$bytes" =~ ^[0-9]+$ ]]; then
+    echo "data-size: expected an integer byte count, got '${row}'" >&2
+    exit 1
+fi
+printf '%s\n' "$bytes"

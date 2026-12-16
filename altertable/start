@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The warehouse is already running. Clear the local stopped flag so ./check
+# will talk to the API again. Idempotent.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+rm -f "$AT_STOPPED"
+exit 0

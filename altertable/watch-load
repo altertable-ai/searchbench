@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Live index-build progress. Run in a second terminal while ./load is building
+# TNVYX sidecars. Exits when nothing is pending.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+at_require_config
+
+sql="SELECT count(*)::BIGINT FROM ducklake_search_index_pending_files('${ALTERTABLE_CATALOG}', '${ALTERTABLE_TABLE}', 'TNVYX', schema := '${ALTERTABLE_SCHEMA}')"
+
+while true; do
+    err=$(mktemp)
+    if row=$(at_sql "$sql" 2>"$err" | tail -n1); then
+        n=$(jq -r '.[0] // "?"' <<<"$row")
+        printf '[watch-load] %s pending_files=%s\n' "$(date '+%H:%M:%S')" "$n"
+        rm -f "$err"
+        if [[ "$n" == "0" ]]; then
+            exit 0
+        fi
+    else
+        printf '[watch-load] %s waiting for the index\n' "$(date '+%H:%M:%S')" >&2
+        cat "$err" >&2 || true
+        rm -f "$err"
+    fi
+    sleep 5
+done

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Upload part_*.parquet, then build a Tantivy full-text index on body.
+#
+# The driver's load_time wraps this whole script, so it includes the upload
+# and the sidecar build (the same way other engines' load_time includes their
+# index build).
+#
+# First file uses mode=overwrite (replaces the table). Further parts append.
+# The index is registered with populate=0 and filled by
+# ducklake_search_build_index, so a multi-file corpus commits sidecars in
+# batches instead of one unbounded CREATE INDEX.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+at_require_config
+
+: "${SEARCHBENCH_DATASET:=otel_logs_1b}"
+: "${SEARCHBENCH_DATA_DIR:?SEARCHBENCH_DATA_DIR must be set to a directory containing part_*.parquet (no default)}"
+: "${SEARCHBENCH_PYTHON:=python3}"
+
+log() { printf '[load] %s\n' "$*" >&2; }
+die() { printf '[load] ERROR: %s\n' "$*" >&2; exit 1; }
+
+mem="$ALTERTABLE_INDEX_MEMORY_MB"
+batch="$ALTERTABLE_BUILD_BATCH"
+[[ "$mem" =~ ^[0-9]+$ && "$mem" -ge 15 && "$mem" -le 4293 ]] \
+    || die "ALTERTABLE_INDEX_MEMORY_MB must be an integer from 15 to 4293 (Tantivy writer budget)"
+[[ "$batch" =~ ^[0-9]+$ && "$batch" -ge 1 ]] \
+    || die "ALTERTABLE_BUILD_BATCH must be a positive integer"
+
+[[ -d "$SEARCHBENCH_DATA_DIR" ]] || die "missing data dir: $SEARCHBENCH_DATA_DIR"
+shopt -s nullglob
+files=( "$SEARCHBENCH_DATA_DIR"/part_*.parquet )
+shopt -u nullglob
+[[ ${#files[@]} -gt 0 ]] || die "no part_*.parquet in $SEARCHBENCH_DATA_DIR"
+
+# Best-effort. Overwrite below replaces the table either way; dropping first
+# avoids CREATE INDEX colliding with a sidecar index left on the old table.
+if ! at_sql "DROP INDEX IF EXISTS ${AT_INDEX_SQL}" >/dev/null; then
+    log "no existing index to drop"
+fi
+
+i=0
+for f in "${files[@]}"; do
+    mode=append
+    if [[ "$i" -eq 0 ]]; then
+        mode=overwrite
+    fi
+    qs=$(jq -rn \
+        --arg c "$ALTERTABLE_CATALOG" --arg s "$ALTERTABLE_SCHEMA" \
+        --arg t "$ALTERTABLE_TABLE" --arg m "$mode" \
+        '"catalog=\($c|@uri)&schema=\($s|@uri)&table=\($t|@uri)&mode=\($m|@uri)"')
+    log "uploading $(basename "$f") mode=${mode}"
+    resp=$(mktemp)
+    set +e
+    http=$(curl -sS --http1.1 --connect-timeout 15 --max-time "${ALTERTABLE_UPLOAD_MAX_TIME:-7200}" \
+        -o "$resp" -w '%{http_code}' \
+        -T "$f" -X POST \
+        -H 'Content-Type: application/parquet' \
+        -H "Authorization: Basic ${AT_AUTH}" \
+        "${ALTERTABLE_API_URL}/upload?${qs}")
+    crc=$?
+    set -e
+    if [[ "$crc" -ne 0 || ! "$http" =~ ^2[0-9][0-9]$ ]]; then
+        echo "[load] upload failed (curl=${crc} http=${http:-none})" >&2
+        cat "$resp" >&2 || true
+        rm -f "$resp"
+        exit 1
+    fi
+    rm -f "$resp"
+    i=$((i + 1))
+done
+
+# Parquet stores the three *Attributes columns as MAP(VARCHAR, VARCHAR).
+# DuckLake cannot ALTER that type to VARIANT, and a direct ::VARIANT cast keeps
+# the map's physical shape: an array of {key, value} structs. Round-tripping
+# through JSON text produces an object VARIANT, so attribute names are fields
+# (variant_extract(ResourceAttributes, 'service.name')). Map values stay
+# strings, including ones that happen to contain JSON text.
+log "rewriting ResourceAttributes, ScopeAttributes, LogAttributes as object VARIANT"
+at_sql "CREATE OR REPLACE TABLE ${AT_TABLE_SQL} AS
+SELECT * REPLACE (
+    (ResourceAttributes::JSON::VARCHAR::JSON)::VARIANT AS ResourceAttributes,
+    (ScopeAttributes::JSON::VARCHAR::JSON)::VARIANT AS ScopeAttributes,
+    (LogAttributes::JSON::VARCHAR::JSON)::VARIANT AS LogAttributes
+) FROM ${AT_TABLE_SQL}" >/dev/null
+
+log "columns:"
+at_sql "SELECT column_name || ' ' || column_type FROM (DESCRIBE ${AT_TABLE_SQL})" \
+    | jq -r '.[0]' >&2
+
+# Compact the uploaded parts (and the VARIANT rewrite's output) into the final
+# file layout before indexing: sidecars are per data file, so optimizing after
+# the build would rewrite the files they index. Counted in load_time.
+# ALTERTABLE_OPTIMIZE=0 skips it, to measure what the compacted layout costs.
+if [[ "${ALTERTABLE_OPTIMIZE:-1}" != 0 ]]; then
+    log "optimizing ${AT_TABLE_SQL} (FULL)"
+    at_sql "OPTIMIZE TABLE ${AT_TABLE_SQL} FULL" >/dev/null
+else
+    log "skipping OPTIMIZE (ALTERTABLE_OPTIMIZE=0)"
+fi
+
+# default tokenizer: Tantivy simple tokenizer, split on non-alphanumeric and
+# lowercase, no stemmer and no stopwords. freqs_positions so phrases and
+# proximity have term positions; fieldnorms so BM25 is length-normalized.
+log "registering TNVYX index on body (memory_budget_mb=${mem}, populate=0)"
+at_sql "CREATE INDEX ${ALTERTABLE_TABLE}_fts ON ${AT_TABLE_SQL} USING TNVYX (body) WITH (tokenizer='default', postings='freqs_positions', fieldnorms=1, memory_budget_mb=${mem}, populate=0)" >/dev/null
+
+log "building sidecars in batches of ${batch}"
+stalls=0
+while true; do
+    row=$(at_sql "SELECT files_built, files_remaining FROM ducklake_search_build_index('${ALTERTABLE_CATALOG}', '${ALTERTABLE_TABLE}', 'TNVYX', schema := '${ALTERTABLE_SCHEMA}', max_built_indices := ${batch})" | tail -n1)
+    [[ -n "$row" ]] || die "ducklake_search_build_index returned no row"
+    built=$(jq -r '.[0]' <<<"$row")
+    rem=$(jq -r '.[1]' <<<"$row")
+    log "index build: built=${built} remaining=${rem}"
+    if [[ "$rem" == "0" ]]; then
+        break
+    fi
+    if [[ "$built" == "0" ]]; then
+        stalls=$((stalls + 1))
+        if [[ "$stalls" -ge 3 ]]; then
+            die "index build made no progress (remaining=${rem})"
+        fi
+    else
+        stalls=0
+    fi
+done
+
+got=$(at_sql "SELECT count(*)::BIGINT FROM ${AT_TABLE_SQL}" | tail -n1 | jq -r '.[0]')
+[[ "$got" != "0" && "$got" != "null" ]] || die "table is empty after upload"
+
+expected=""
+if "$SEARCHBENCH_PYTHON" -c 'import pyarrow.parquet' >/dev/null 2>&1; then
+    expected=$("$SEARCHBENCH_PYTHON" - "$SEARCHBENCH_DATA_DIR" <<'PY'
+import glob, sys
+import pyarrow.parquet as pq
+files = sorted(glob.glob(sys.argv[1] + "/part_*.parquet"))
+print(sum(pq.ParquetFile(f).metadata.num_rows for f in files))
+PY
+)
+fi
+if [[ -n "$expected" ]]; then
+    log "rows=${got} expected=${expected}"
+    [[ "$got" == "$expected" ]] || die "loaded ${got} rows, parquet has ${expected}"
+else
+    log "rows=${got} (pyarrow not installed; skipped the local row-count check)"
+fi
+log "done"

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Mark the adapter stopped. Does not shut down the remote warehouse.
+# ./check fails until ./start, which is what the driver's between-query
+# restart cycle waits on.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+touch "$AT_STOPPED"
+exit 0

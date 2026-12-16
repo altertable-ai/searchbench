@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# One SQL statement on stdin.
+# stdout: result rows (one JSON array per line, the API's data lines).
+# stderr: SEARCHBENCH_ROWS=<n>, then the elapsed seconds on the LAST line.
+#
+# Elapsed time is the server's duration_ms (GET /query/{id}), matching the
+# ClickBench Altertable adapter. A hosted engine's HTTPS round trip is not
+# comparable to the localhost curl %{time_total} the other HTTP adapters
+# record. If the log row is not ready, fall back to that round trip.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+
+q=$(cat)
+q="${q%$'\r'}"
+
+if [[ "$q" == UNSUPPORTED:* ]]; then
+    echo "skipping unsupported query: ${q#UNSUPPORTED: }" >&2
+    exit 0
+fi
+[[ -n "${q//[[:space:]]/}" ]] || { echo "empty query" >&2; exit 1; }
+
+rows_file=$(mktemp)
+at_sql "$q" >"$rows_file"
+cat "$rows_file"
+
+if [[ -s "$rows_file" ]]; then
+    count=$(grep -c . "$rows_file" || true)
+else
+    count=0
+fi
+rm -f "$rows_file"
+
+elapsed=$(at_duration_s "$AT_QUERY_ID" || true)
+if [[ -z "$elapsed" ]]; then
+    echo "duration_ms unavailable for ${AT_QUERY_ID:-<no query id>}; using client round-trip" >&2
+    elapsed="$AT_TIME_TOTAL"
+fi
+if [[ ! "$elapsed" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "could not parse elapsed time '${elapsed}'" >&2
+    exit 1
+fi
+
+echo "SEARCHBENCH_ROWS=${count}" >&2
+printf '%s\n' "$elapsed" >&2
